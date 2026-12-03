@@ -8,7 +8,9 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestModsecurity_ServeHTTP(t *testing.T) {
@@ -160,5 +162,64 @@ func TestModsecurity_ServeHTTP(t *testing.T) {
 			assert.Equal(t, tt.expectBody, string(body))
 			assert.Equal(t, tt.expectStatus, resp.StatusCode)
 		})
+	}
+}
+
+func TestModsecurity_JailExpiryDoesNotHang(t *testing.T) {
+	var wafCalls atomic.Int32
+	wafServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if wafCalls.Add(1) == 1 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer wafServer.Close()
+
+	service := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	config := &Config{
+		TimeoutMillis:                  2000,
+		ModSecurityUrl:                 wafServer.URL,
+		JailEnabled:                    true,
+		BadRequestsThresholdCount:      1,
+		BadRequestsThresholdPeriodSecs: 600,
+		JailTimeDurationSecs:           1,
+	}
+	mw, err := New(context.Background(), service, config, "modsecurity-middleware")
+	if err != nil {
+		t.Fatalf("Failed to create middleware: %v", err)
+	}
+
+	newReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/test", nil)
+		req.RemoteAddr = "192.0.2.1:4242"
+		return req
+	}
+
+	rw := httptest.NewRecorder()
+	mw.ServeHTTP(rw, newReq())
+	assert.Equal(t, http.StatusForbidden, rw.Code)
+
+	rw = httptest.NewRecorder()
+	mw.ServeHTTP(rw, newReq())
+	assert.Equal(t, http.StatusTooManyRequests, rw.Code)
+
+	time.Sleep(1100 * time.Millisecond)
+
+	done := make(chan int, 1)
+	go func() {
+		rw := httptest.NewRecorder()
+		mw.ServeHTTP(rw, newReq())
+		done <- rw.Code
+	}()
+
+	select {
+	case code := <-done:
+		assert.Equal(t, http.StatusOK, code)
+	case <-time.After(5 * time.Second):
+		t.Fatal("request after jail expiry did not return: jail lock deadlock")
 	}
 }
