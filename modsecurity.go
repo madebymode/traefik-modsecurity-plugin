@@ -112,15 +112,10 @@ func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	clientIP := req.RemoteAddr
 
 	// Check if the client is in jail, if jail is enabled
-	if a.jailEnabled {
-		a.jailMutex.RLock()
-		if a.isClientInJail(clientIP) {
-			a.jailMutex.RUnlock()
-			a.logger.Printf("client %s is jailed", clientIP)
-			http.Error(rw, "Too Many Requests", http.StatusTooManyRequests)
-			return
-		}
-		a.jailMutex.RUnlock()
+	if a.jailEnabled && a.isClientInJail(clientIP) {
+		a.logger.Printf("client %s is jailed", clientIP)
+		http.Error(rw, "Too Many Requests", http.StatusTooManyRequests)
+		return
 	}
 
 	// Buffer the body if we want to read it here and send it in the request.
@@ -216,20 +211,20 @@ func (a *Modsecurity) recordOffense(clientIP string) {
 }
 
 func (a *Modsecurity) isClientInJail(clientIP string) bool {
-	if releaseTime, exists := a.jailRelease[clientIP]; exists {
-		if time.Now().Before(releaseTime) {
-			return true
-		}
-		a.releaseFromJail(clientIP)
-	}
-	return false
-}
-
-func (a *Modsecurity) releaseFromJail(clientIP string) {
 	a.jailMutex.Lock()
-	defer a.jailMutex.Unlock()
-
+	releaseTime, exists := a.jailRelease[clientIP]
+	if !exists {
+		a.jailMutex.Unlock()
+		return false
+	}
+	if time.Now().Before(releaseTime) {
+		a.jailMutex.Unlock()
+		return true
+	}
 	delete(a.jail, clientIP)
 	delete(a.jailRelease, clientIP)
+	a.jailMutex.Unlock()
+
 	a.logger.Printf("client %s released from jail", clientIP)
+	return false
 }
