@@ -65,6 +65,9 @@ This plugin supports these configuration:
 * `badRequestsThresholdCount`: (optional) # of 403s a clientIP can trigger from OWASP before being adding to jail
 * `badRequestsThresholdPeriodSecs` (optional) # the period, in seconds, that the threshold must meet before a client is added to the 429 jail
 
+Each middleware instance tracks its own jail. Traefik can create separate
+instances of the same middleware for different routers.
+
 ## Local development (docker-compose.local.yml)
 
 See [docker-compose.local.yml](docker-compose.local.yml)
