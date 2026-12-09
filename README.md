@@ -47,10 +47,11 @@ The plugin sends a copy of the HTTP request to ModSecurity, which proxies
 approved requests to the dummy service. WAF responses of 400 or higher are
 returned to the client. WAF connection failures return 502.
 
-By default, the plugin retains the v1.6 behavior for redirects and WebSocket
-upgrades. Set `strictWAF: true` to require a 2xx from ModSecurity before
-forwarding the request, including WebSocket handshakes. In strict mode,
-redirects and other responses below 400 outside the 2xx range return 502.
+ModSecurity must return a 2xx before a WebSocket handshake can reach the
+backend. The backend handles WebSocket frames after the upgrade. Set
+`strictWAF: true` to require a 2xx for regular HTTP requests too. When a 2xx
+is required, a redirect or another response below 400 outside the 2xx range
+returns 502.
 
 ## Configuration
 

@@ -53,6 +53,7 @@ type Modsecurity struct {
 	strictWAFURL                   *url.URL
 	maxBodySize                    int64
 	httpClient                     *http.Client
+	noRedirectClient               *http.Client
 	logger                         *log.Logger
 	jailEnabled                    bool
 	badRequestsThresholdCount      int
@@ -104,6 +105,13 @@ func New(_ context.Context, next http.Handler, config *Config, _ string) (http.H
 		},
 	}
 	client := &http.Client{Timeout: timeout, Transport: transport}
+	noRedirectClient := &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	var wafURL *url.URL
 	if config.StrictWAF {
 		var err error
@@ -123,9 +131,6 @@ func New(_ context.Context, next http.Handler, config *Config, _ string) (http.H
 				return nil, fmt.Errorf("jail threshold, threshold period, and jail duration must be positive and within range")
 			}
 		}
-		client.CheckRedirect = func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
 	}
 
 	return &Modsecurity{
@@ -134,6 +139,7 @@ func New(_ context.Context, next http.Handler, config *Config, _ string) (http.H
 		maxBodySize:                    config.MaxBodySize,
 		next:                           next,
 		httpClient:                     client,
+		noRedirectClient:               noRedirectClient,
 		logger:                         log.New(os.Stdout, "", log.LstdFlags),
 		jailEnabled:                    config.JailEnabled,
 		badRequestsThresholdCount:      config.BadRequestsThresholdCount,
@@ -146,18 +152,9 @@ func New(_ context.Context, next http.Handler, config *Config, _ string) (http.H
 
 func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	strict := a.strictWAFURL != nil
-	if strict {
-		if req.URL.Opaque != "" || !strings.HasPrefix(req.URL.Path, "/") || req.Method == http.MethodConnect {
-			http.Error(rw, "Unsupported request target", http.StatusBadRequest)
-			return
-		}
-	} else {
-		for _, upgrade := range req.Header.Values("Upgrade") {
-			if upgrade == "websocket" {
-				a.next.ServeHTTP(rw, req)
-				return
-			}
-		}
+	if strict && (req.URL.Opaque != "" || !strings.HasPrefix(req.URL.Path, "/") || req.Method == http.MethodConnect) {
+		http.Error(rw, "Unsupported request target", http.StatusBadRequest)
+		return
 	}
 
 	// Key the jail on the IP alone: RemoteAddr includes the ephemeral source port,
@@ -212,12 +209,20 @@ func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	}
 
 	proxyReq.Header = req.Header.Clone()
+	stripHopByHopHeaders(proxyReq.Header)
+	// The client-facing server has already read the body and handled 100-continue.
+	proxyReq.Header.Del("Expect")
 	if strict {
 		proxyReq.Host = req.Host
-		stripHopByHopHeaders(proxyReq.Header)
 	}
 
-	resp, err := a.httpClient.Do(proxyReq)
+	// An upgrade requires approval for the original handshake, before any redirect.
+	requireApproval := strict || len(req.Header.Values("Upgrade")) != 0
+	client := a.httpClient
+	if requireApproval {
+		client = a.noRedirectClient
+	}
+	resp, err := client.Do(proxyReq)
 	if err != nil {
 		a.logger.Print("failed to send HTTP request to ModSecurity")
 		http.Error(rw, "", http.StatusBadGateway)
@@ -234,7 +239,7 @@ func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		forwardResponse(resp, rw)
 		return
 	}
-	if strict && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+	if requireApproval && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		resp.Body.Close()
 		a.logger.Printf("unexpected ModSecurity response status: %d", resp.StatusCode)
 		http.Error(rw, "", http.StatusBadGateway)
