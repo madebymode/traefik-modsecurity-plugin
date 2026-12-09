@@ -20,6 +20,8 @@ import (
 
 const (
 	defaultMaxBodySize = 10 << 20
+	maxJailEntries     = 65536
+	jailCleanupPeriod  = time.Minute
 )
 
 // Config the plugin configuration.
@@ -58,7 +60,8 @@ type Modsecurity struct {
 	jailTimeDurationSecs           int
 	jail                           map[string][]time.Time
 	jailRelease                    map[string]time.Time
-	jailMutex                      sync.RWMutex
+	jailMutex                      sync.Mutex
+	nextJailCleanup                time.Time
 }
 
 // New creates a new Modsecurity plugin with the given configuration.
@@ -74,6 +77,14 @@ func New(_ context.Context, next http.Handler, config *Config, _ string) (http.H
 	}
 	if config.MaxBodySize < 0 {
 		return nil, fmt.Errorf("maxBodySize cannot be negative")
+	}
+	if config.JailEnabled {
+		maxSeconds := int64(time.Duration(1<<63-1) / time.Second)
+		if config.BadRequestsThresholdCount <= 0 ||
+			config.BadRequestsThresholdPeriodSecs <= 0 || int64(config.BadRequestsThresholdPeriodSecs) > maxSeconds ||
+			config.JailTimeDurationSecs <= 0 || int64(config.JailTimeDurationSecs) > maxSeconds {
+			return nil, fmt.Errorf("jail threshold, threshold period, and jail duration must be positive and within range")
+		}
 	}
 	maxBodySize := config.MaxBodySize
 	if maxBodySize == 0 {
@@ -259,9 +270,19 @@ func (a *Modsecurity) recordOffense(clientIP string) {
 	defer a.jailMutex.Unlock()
 
 	now := time.Now()
+	a.cleanupJail(now)
+	if release, exists := a.jailRelease[clientIP]; exists {
+		if now.Before(release) {
+			return
+		}
+		delete(a.jailRelease, clientIP)
+	}
+	if _, exists := a.jail[clientIP]; !exists && len(a.jail)+len(a.jailRelease) >= maxJailEntries {
+		return
+	}
 	// Remove offenses that are older than the threshold period
 	if offenses, exists := a.jail[clientIP]; exists {
-		var newOffenses []time.Time
+		newOffenses := offenses[:0]
 		for _, offense := range offenses {
 			if now.Sub(offense) <= time.Duration(a.badRequestsThresholdPeriodSecs)*time.Second {
 				newOffenses = append(newOffenses, offense)
@@ -277,24 +298,39 @@ func (a *Modsecurity) recordOffense(clientIP string) {
 	if len(a.jail[clientIP]) >= a.badRequestsThresholdCount {
 		a.logger.Printf("client %s reached threshold, putting in jail", clientIP)
 		a.jailRelease[clientIP] = now.Add(time.Duration(a.jailTimeDurationSecs) * time.Second)
+		delete(a.jail, clientIP)
 	}
 }
 
 func (a *Modsecurity) isClientInJail(clientIP string) bool {
 	a.jailMutex.Lock()
-	releaseTime, exists := a.jailRelease[clientIP]
-	if !exists {
-		a.jailMutex.Unlock()
-		return false
-	}
-	if time.Now().Before(releaseTime) {
-		a.jailMutex.Unlock()
-		return true
-	}
-	delete(a.jail, clientIP)
-	delete(a.jailRelease, clientIP)
-	a.jailMutex.Unlock()
+	defer a.jailMutex.Unlock()
 
-	a.logger.Printf("client %s released from jail", clientIP)
-	return false
+	releaseTime, exists := a.jailRelease[clientIP]
+	now := time.Now()
+	if exists && !now.Before(releaseTime) {
+		delete(a.jailRelease, clientIP)
+		a.logger.Printf("client %s released from jail", clientIP)
+	}
+	a.cleanupJail(now)
+	return exists && now.Before(releaseTime)
+}
+
+// cleanupJail is called with jailMutex held.
+func (a *Modsecurity) cleanupJail(now time.Time) {
+	if now.Before(a.nextJailCleanup) {
+		return
+	}
+	a.nextJailCleanup = now.Add(jailCleanupPeriod)
+	cutoff := now.Add(-time.Duration(a.badRequestsThresholdPeriodSecs) * time.Second)
+	for clientIP, offenses := range a.jail {
+		if offenses[len(offenses)-1].Before(cutoff) {
+			delete(a.jail, clientIP)
+		}
+	}
+	for clientIP, release := range a.jailRelease {
+		if !now.Before(release) {
+			delete(a.jailRelease, clientIP)
+		}
+	}
 }
