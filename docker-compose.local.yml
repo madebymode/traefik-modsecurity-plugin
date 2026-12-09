@@ -12,6 +12,7 @@ services:
       - --experimental.localPlugins.traefik-modsecurity-plugin.moduleName=github.com/madebymode/traefik-modsecurity-plugin
     environment:
       ENABLE_WAF_JAIL: "true"
+      USE_PLUGIN_BODY_LIMIT: "true"
     volumes:
       - ./traefik-dynamic.yml:/etc/traefik/dynamic.yml:ro
       - .:/plugins-local/src/github.com/madebymode/traefik-modsecurity-plugin:ro
