@@ -1,58 +1,37 @@
-version: "3.7"
-
 services:
   traefik:
-    image: traefik
+    image: traefik:v3.8.1@sha256:e7db1d52872c35deece0a5094549bd49ff8f63f940b88b92b9fc6a48a80c729a
     ports:
-      - "80:80"
-      - "8080:8080"
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:8080:8080"
     command:
-      - "--log.level=DEBUG"
-      - "--accesslog=true"
       - --api.dashboard=true
       - --api.insecure=true
-      - --experimental.plugins.traefik-modsecurity-plugin.modulename=github.com/madebymode/traefik-modsecurity-plugin
-      - --experimental.plugins.traefik-modsecurity-plugin.version=v1.6.0
-      - --providers.docker=true
       - --entrypoints.http.address=:80
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+      - --experimental.plugins.traefik-modsecurity-plugin.modulename=github.com/madebymode/traefik-modsecurity-plugin
+      - --experimental.plugins.traefik-modsecurity-plugin.version=v1.6.2
+    environment:
+      ENABLE_WAF_JAIL: "true"
     volumes:
-      - '/var/run/docker.sock:/var/run/docker.sock'
-    labels:
-      - traefik.enable=true
-      - traefik.http.services.traefik.loadbalancer.server.port=8080
-      # use traefiks built-in maxRequestBodyBytes middleware - there's no need for us to bake this ourselves
-      - traefik.http.middlewares.limit.buffering.maxRequestBodyBytes=1048576
-      - traefik.http.middlewares.waf.plugin.traefik-modsecurity-plugin.modSecurityUrl=http://waf:8080
-      - traefik.http.middlewares.waf.plugin.traefik-modsecurity-plugin.jailEnabled=true
+      - ./traefik-dynamic.yml:/etc/traefik/dynamic.yml:ro
 
   waf:
-    image: owasp/modsecurity-crs:4.3.0-apache-alpine-202406090906
+    image: owasp/modsecurity-crs:4.31.0-apache-alpine-202612090212@sha256:26ff9101fcca25d0c87195dd99cee9a520eb82b3cf5feb90cb1ea8dc04a1406c
     environment:
-      - PARANOIA=1
-      - ANOMALY_INBOUND=10
-      - ANOMALY_OUTBOUND=5
-      - BACKEND=http://dummy
-      # New in CRS 4
-      - REPORTING_LEVEL=2
-
-      #######################################################
-      # ModSecurity ENV Variables
-      #######################################################
-
-      - MODSEC_AUDIT_LOG_FORMAT=JSON
-      - MODSEC_RULE_ENGINE=On
+      BLOCKING_PARANOIA: "1"
+      ANOMALY_INBOUND: "5"
+      ANOMALY_OUTBOUND: "5"
+      BACKEND: http://dummy
+      REPORTING_LEVEL: "2"
+      MODSEC_AUDIT_LOG_FORMAT: JSON
+      MODSEC_RULE_ENGINE: "On"
 
   dummy:
-    image: traefik/whoami
+    image: traefik/whoami:v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44
 
   website-with-waf:
-    image: traefik/whoami
-    labels:
-      - traefik.enable=true
-      - traefik.http.routers.website-with-waf.rule=PathPrefix(`/website`)
-      - traefik.http.routers.website-with-waf.middlewares=waf@docker
+    image: traefik/whoami:v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44
+
   website:
-    image: traefik/whoami
-    labels:
-      - traefik.enable=true
-      - traefik.http.routers.website.rule=PathPrefix(`/bypass`)
+    image: traefik/whoami:v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44

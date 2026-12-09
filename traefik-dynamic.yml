@@ -1,0 +1,31 @@
+http:
+  routers:
+    website-with-waf:
+      entryPoints: [http]
+      rule: PathPrefix(`/website`)
+      middlewares: [limit, waf]
+      service: website-with-waf
+    website:
+      entryPoints: [http]
+      rule: PathPrefix(`/bypass`)
+      service: website
+  middlewares:
+    limit:
+      buffering:
+        maxRequestBodyBytes: 10485760
+    waf:
+      plugin:
+        traefik-modsecurity-plugin:
+          modSecurityUrl: http://waf:8080
+          {{ if eq (env "ENABLE_WAF_JAIL") "true" }}
+          jailEnabled: true
+          {{ end }}
+  services:
+    website-with-waf:
+      loadBalancer:
+        servers:
+          - url: http://website-with-waf
+    website:
+      loadBalancer:
+        servers:
+          - url: http://website
