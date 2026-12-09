@@ -246,10 +246,6 @@ func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Drain small responses to let the transport reuse its connection to the WAF.
-	if resp.ContentLength > 0 && resp.ContentLength <= 32<<10 {
-		io.Copy(io.Discard, resp.Body)
-	}
 	resp.Body.Close()
 	a.next.ServeHTTP(rw, requestForNext(req))
 }
