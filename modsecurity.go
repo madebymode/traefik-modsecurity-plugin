@@ -108,6 +108,7 @@ func New(_ context.Context, next http.Handler, config *Config, _ string) (http.H
 	// transport is a custom http.Transport with various timeouts and configurations for optimal performance.
 	transport := &http.Transport{
 		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
