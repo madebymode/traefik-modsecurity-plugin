@@ -310,6 +310,7 @@ func TestModsecurity_RequiresWAFApproval(t *testing.T) {
 
 	config := CreateConfig()
 	config.ModSecurityUrl = waf.URL + "/inspect/"
+	config.MaxBodySize = 4
 	service := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "websocket", r.Header.Get("Upgrade"))
 		body, err := io.ReadAll(r.Body)
@@ -333,6 +334,8 @@ func TestModsecurity_RequiresWAFApproval(t *testing.T) {
 	}{
 		{"allowed", "/valid%20path?count=1&count=2", "data", 4, http.StatusCreated},
 		{"redirect", "/redirect", "data", 4, http.StatusBadGateway},
+		{"oversized", "/valid", "12345", 5, http.StatusRequestEntityTooLarge},
+		{"oversized streaming", "/valid", "12345", -1, http.StatusRequestEntityTooLarge},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "http://app.example.com"+tt.path, strings.NewReader(tt.body))

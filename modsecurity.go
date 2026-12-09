@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -17,10 +18,15 @@ import (
 	"time"
 )
 
+const (
+	defaultMaxBodySize = 10 << 20
+)
+
 // Config the plugin configuration.
 type Config struct {
 	TimeoutMillis                  int64  `json:"timeoutMillis,omitempty"`
 	ModSecurityUrl                 string `json:"modSecurityUrl,omitempty"`
+	MaxBodySize                    int64  `json:"maxBodySize,omitempty"`
 	JailEnabled                    bool   `json:"jailEnabled,omitempty"`
 	BadRequestsThresholdCount      int    `json:"badRequestsThresholdCount,omitempty"`
 	BadRequestsThresholdPeriodSecs int    `json:"badRequestsThresholdPeriodSecs,omitempty"` // Period in seconds to track attempts
@@ -31,6 +37,7 @@ type Config struct {
 func CreateConfig() *Config {
 	return &Config{
 		TimeoutMillis:                  2000,
+		MaxBodySize:                    defaultMaxBodySize,
 		JailEnabled:                    false,
 		BadRequestsThresholdCount:      25,
 		BadRequestsThresholdPeriodSecs: 600,
@@ -42,6 +49,7 @@ func CreateConfig() *Config {
 type Modsecurity struct {
 	next                           http.Handler
 	modSecurityURL                 *url.URL
+	maxBodySize                    int64
 	httpClient                     *http.Client
 	logger                         *log.Logger
 	jailEnabled                    bool
@@ -63,6 +71,13 @@ func New(_ context.Context, next http.Handler, config *Config, _ string) (http.H
 	}
 	if config.TimeoutMillis < 0 || config.TimeoutMillis > int64(time.Duration(1<<63-1)/time.Millisecond) {
 		return nil, fmt.Errorf("timeoutMillis is out of range")
+	}
+	if config.MaxBodySize < 0 {
+		return nil, fmt.Errorf("maxBodySize cannot be negative")
+	}
+	maxBodySize := config.MaxBodySize
+	if maxBodySize == 0 {
+		maxBodySize = defaultMaxBodySize
 	}
 
 	// Use a custom client with predefined timeout of 2 seconds
@@ -96,6 +111,7 @@ func New(_ context.Context, next http.Handler, config *Config, _ string) (http.H
 
 	return &Modsecurity{
 		modSecurityURL: wafURL,
+		maxBodySize:    maxBodySize,
 		next:           next,
 		httpClient: &http.Client{
 			Timeout:   timeout,
@@ -134,13 +150,23 @@ func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if req.ContentLength > a.maxBodySize {
+		http.Error(rw, "Request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
 	var body []byte
 	if req.Body != nil && req.Body != http.NoBody {
-		defer req.Body.Close()
+		limitedBody := http.MaxBytesReader(rw, req.Body, a.maxBodySize)
+		defer limitedBody.Close()
 		var err error
-		body, err = io.ReadAll(req.Body)
+		body, err = io.ReadAll(limitedBody)
 		if err != nil {
-			http.Error(rw, "Could not read request body", http.StatusBadRequest)
+			var sizeErr *http.MaxBytesError
+			if errors.As(err, &sizeErr) {
+				http.Error(rw, "Request body too large", http.StatusRequestEntityTooLarge)
+			} else {
+				http.Error(rw, "Could not read request body", http.StatusBadRequest)
+			}
 			return
 		}
 		req.Body = io.NopCloser(bytes.NewReader(body))
