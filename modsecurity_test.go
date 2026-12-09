@@ -253,11 +253,12 @@ func TestModsecurity_JailKeyIgnoresSourcePort(t *testing.T) {
 	})
 
 	for _, tt := range []struct {
-		name  string
-		addrs [3]string
+		name      string
+		addrs     [3]string
+		otherAddr string
 	}{
-		{"ipv4", [3]string{"192.0.2.1:40001", "192.0.2.1:40002", "192.0.2.1:40003"}},
-		{"ipv6", [3]string{"[2001:db8::1]:40001", "[2001:db8::1]:40002", "[2001:db8::1]:40003"}},
+		{"ipv4", [3]string{"192.0.2.1:40001", "192.0.2.1:40002", "192.0.2.1:40003"}, "192.0.2.2:40003"},
+		{"ipv6", [3]string{"[2001:db8::1]:40001", "[2001:db8::1]:40002", "[2001:db8::1]:40003"}, "[2001:db8::2]:40003"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			config := &Config{
@@ -285,6 +286,7 @@ func TestModsecurity_JailKeyIgnoresSourcePort(t *testing.T) {
 			assert.Equal(t, http.StatusForbidden, send("/?attack=1", tt.addrs[0]))
 			assert.Equal(t, http.StatusForbidden, send("/?attack=1", tt.addrs[1]))
 			assert.Equal(t, http.StatusTooManyRequests, send("/", tt.addrs[2]))
+			assert.Equal(t, http.StatusOK, send("/", tt.otherAddr))
 		})
 	}
 }
