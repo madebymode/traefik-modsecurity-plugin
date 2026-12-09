@@ -44,11 +44,13 @@ checkout. Both publish the HTTP entry point and dashboard on IPv4 loopback.
 ## How it works
 
 The plugin sends a copy of the HTTP request to ModSecurity, which proxies
-approved requests to the dummy service. A 2xx response allows the original
-request to reach the real service. WAF responses of 400 or higher are returned
-to the client. Redirects, unexpected statuses, and WAF connection failures
-return 502. ModSecurity inspects WebSocket handshakes. The backend handles the
-frames after the connection upgrades.
+approved requests to the dummy service. WAF responses of 400 or higher are
+returned to the client. WAF connection failures return 502.
+
+By default, the plugin retains the v1.6 behavior for redirects and WebSocket
+upgrades. Set `strictWAF: true` to require a 2xx from ModSecurity before
+forwarding the request, including WebSocket handshakes. In strict mode,
+redirects and other responses below 400 outside the 2xx range return 502.
 
 ## Configuration
 
@@ -58,8 +60,11 @@ This plugin supports these configuration:
   ModSecurity container, with an optional path prefix.
 * `timeoutMillis`: (optional) timeout in milliseconds for the http client to talk with modsecurity container. (default 2
   seconds)
-* `maxBodySize`: (optional) maximum request body size in bytes. The default is
-  10 MiB, and larger bodies receive HTTP 413.
+* `maxBodySize`: (optional) maximum request body size in bytes. Omit it or use
+  zero to let your existing Traefik or WAF limits apply. Requests over a
+  configured limit receive HTTP 413.
+* `strictWAF`: (optional) enable stricter request forwarding. Defaults to
+  false. The local demo enables it and sets `maxBodySize` to 10 MiB.
 * `jailEnabled`:  (optional) 429 jail for repeat offenders (based on threshold settings)
 * `jailTimeDurationSecs`:  (optional) how long a client will be jailed for, in seconds
 * `badRequestsThresholdCount`: (optional) # of 403s a clientIP can trigger from OWASP before being adding to jail
@@ -67,6 +72,8 @@ This plugin supports these configuration:
 
 Each middleware instance tracks its own jail. Traefik can create separate
 instances of the same middleware for different routers.
+
+Each request sent to ModSecurity gets a fresh decision.
 
 ## Local development (docker-compose.local.yml)
 

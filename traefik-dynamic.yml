@@ -21,6 +21,10 @@ http:
       plugin:
         traefik-modsecurity-plugin:
           modSecurityUrl: http://waf:8080
+          {{ if eq (env "USE_PLUGIN_BODY_LIMIT") "true" }}
+          strictWAF: true
+          maxBodySize: 10485760
+          {{ end }}
           {{ if eq (env "ENABLE_WAF_JAIL") "true" }}
           jailEnabled: true
           {{ end }}
