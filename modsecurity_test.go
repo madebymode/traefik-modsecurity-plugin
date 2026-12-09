@@ -448,6 +448,8 @@ func TestModsecurity_InspectsUpgradeRequestsInBothModes(t *testing.T) {
 						backendCalls++
 						assert.Equal(t, "websocket", r.Header.Get("Upgrade"))
 						assert.Equal(t, "Upgrade, X-Connection-Only", r.Header.Get("Connection"))
+						assert.Empty(t, r.Header.Values("X-Connection-Only"))
+						assert.Equal(t, "13", r.Header.Get("Sec-WebSocket-Version"))
 						w.WriteHeader(http.StatusOK)
 					})
 					config := CreateConfig()
@@ -467,6 +469,7 @@ func TestModsecurity_InspectsUpgradeRequestsInBothModes(t *testing.T) {
 					}
 					rw := httptest.NewRecorder()
 					middleware.ServeHTTP(rw, req)
+					assert.Equal(t, "local", req.Header.Get("X-Connection-Only"))
 					assert.Equal(t, tt.wantStatus, rw.Code)
 					assert.Equal(t, int32(1), wafCalls.Load())
 					if tt.wantStatus == http.StatusOK {
@@ -478,6 +481,40 @@ func TestModsecurity_InspectsUpgradeRequestsInBothModes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestModsecurity_ConnectionHeadersOnRegularRequests(t *testing.T) {
+	check := func(r *http.Request) {
+		t.Helper()
+		assert.Empty(t, r.Header.Values("X-Local-One"))
+		assert.Empty(t, r.Header.Values("X-Local-Two"))
+		assert.Equal(t, "visible", r.Header.Get("X-App"))
+	}
+	waf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		check(r)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer waf.Close()
+	cfg := CreateConfig()
+	cfg.ModSecurityUrl = waf.URL
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		check(r)
+		w.WriteHeader(http.StatusCreated)
+	})
+	middleware, err := New(context.Background(), next, cfg, "waf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Add("Connection", "keep-alive, x-local-one")
+	req.Header.Add("Connection", "X-LOCAL-TWO")
+	req.Header.Set("X-Local-One", "first")
+	req.Header.Set("X-Local-Two", "second")
+	req.Header.Set("X-App", "visible")
+	rw := httptest.NewRecorder()
+	middleware.ServeHTTP(rw, req)
+	assert.Equal(t, http.StatusCreated, rw.Code)
+	assert.Equal(t, "first", req.Header.Get("X-Local-One"))
 }
 
 func TestModsecurity_ReusesWAFConnectionsAfterBurst(t *testing.T) {

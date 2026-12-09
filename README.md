@@ -53,6 +53,10 @@ backend. The backend handles WebSocket frames after the upgrade. Set
 is required, a redirect or another response below 400 outside the 2xx range
 returns 502.
 
+The WAF copy omits connection-specific headers. Subsequent middleware also
+receives the request without fields named by `Connection`, except for the
+`Connection` and `Upgrade` headers used for protocol switches.
+
 ## Configuration
 
 This plugin supports these configuration:
