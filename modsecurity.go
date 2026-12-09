@@ -251,7 +251,27 @@ func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		io.Copy(io.Discard, resp.Body)
 	}
 	resp.Body.Close()
-	a.next.ServeHTTP(rw, req)
+	a.next.ServeHTTP(rw, requestForNext(req))
+}
+
+// Downstream middleware must see the same application headers the WAF inspected.
+// Preserve Connection and Upgrade so Traefik can complete a protocol switch.
+func requestForNext(req *http.Request) *http.Request {
+	next := req
+	for _, value := range req.Header.Values("Connection") {
+		for _, option := range strings.Split(value, ",") {
+			field := strings.TrimSpace(option)
+			if strings.EqualFold(field, "Connection") || strings.EqualFold(field, "Upgrade") || len(req.Header.Values(field)) == 0 {
+				continue
+			}
+			if next == req {
+				next = req.WithContext(req.Context())
+				next.Header = req.Header.Clone()
+			}
+			next.Header.Del(field)
+		}
+	}
+	return next
 }
 
 func (a *Modsecurity) wafRequestURL(req *http.Request) string {
