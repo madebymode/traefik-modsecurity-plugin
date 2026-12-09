@@ -31,9 +31,11 @@ Demo with WAF intercepting relative access in query param.
 
 ## Usage (docker-compose.yml)
 
-See [docker-compose.yml](docker-compose.yml)
+The [Compose demo](docker-compose.yml) runs the published plugin version. Use
+the [local Compose demo](docker-compose.local.yml) to try the source in this
+checkout. Both publish the HTTP entry point and dashboard on IPv4 loopback.
 
-1. docker-compose up
+1. Run `docker compose up`.
 2. Go to http://localhost/website, the request is received without warnings
 3. Go to http://localhost/website?test=../etc, the request is intercepted and returned with 403 Forbidden by
    owasp/modsecurity
@@ -41,30 +43,50 @@ See [docker-compose.yml](docker-compose.yml)
 
 ## How it works
 
-This is a very simple plugin that proxies the query to the owasp/modsecurity apache container.
+The plugin sends a copy of the HTTP request to ModSecurity, which proxies
+approved requests to the dummy service. WAF responses of 400 or higher are
+returned to the client. WAF connection failures return 502.
 
-The plugin checks that the response from the waf container hasn't an http code > 400 before forwarding the request to
-the real service.
+ModSecurity must return a 2xx before a WebSocket handshake can reach the
+backend. The backend handles WebSocket frames after the upgrade. Set
+`strictWAF: true` to require a 2xx for regular HTTP requests too. When a 2xx
+is required, a redirect or another response below 400 outside the 2xx range
+returns 502.
 
-If it is > 400, then the error page is returned instead.
-
-The *dummy* service is created so the waf container forward the request to a service and respond with 200 OK all the
-time.
+The WAF copy omits connection-specific headers. Subsequent middleware also
+receives the request without fields named by `Connection`, except for the
+`Connection` and `Upgrade` headers used for protocol switches.
 
 ## Configuration
 
 This plugin supports these configuration:
 
-* `modSecurityUrl`: (**mandatory**) it's the URL for the owasp/modsecurity container.
+* `modSecurityUrl`: (**mandatory**) absolute HTTP or HTTPS URL for the
+  ModSecurity container, with an optional path prefix.
 * `timeoutMillis`: (optional) timeout in milliseconds for the http client to talk with modsecurity container. (default 2
   seconds)
+* `maxBodySize`: (optional) maximum request body size in bytes. Omit it or use
+  zero to let your existing Traefik or WAF limits apply. Requests over a
+  configured limit receive HTTP 413.
+* `strictWAF`: (optional) enable stricter request forwarding. Defaults to
+  false. The local demo enables it and sets `maxBodySize` to 10 MiB.
 * `jailEnabled`:  (optional) 429 jail for repeat offenders (based on threshold settings)
-* `JailTimeDurationSecs`:  (optional) how long a client will be jailed for, in seconds
+* `jailTimeDurationSecs`:  (optional) how long a client will be jailed for, in seconds
 * `badRequestsThresholdCount`: (optional) # of 403s a clientIP can trigger from OWASP before being adding to jail
 * `badRequestsThresholdPeriodSecs` (optional) # the period, in seconds, that the threshold must meet before a client is added to the 429 jail
+
+Each middleware instance tracks its own jail. Traefik can create separate
+instances of the same middleware for different routers.
+
+Each request sent to ModSecurity gets a fresh decision.
 
 ## Local development (docker-compose.local.yml)
 
 See [docker-compose.local.yml](docker-compose.local.yml)
 
-`docker-compose -f docker-compose.local.yml up` to load the local plugin
+`docker compose -f docker-compose.local.yml up` loads the local plugin.
+
+## Releases
+
+Publish Traefik plugin releases manually using a `v1.x.y` tag. Update the
+published version in `docker-compose.yml` after the release is available.
