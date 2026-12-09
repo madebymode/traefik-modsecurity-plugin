@@ -3,7 +3,11 @@ http:
     website-with-waf:
       entryPoints: [http]
       rule: PathPrefix(`/website`)
-      middlewares: [limit, waf]
+      middlewares:
+        {{ if ne (env "USE_PLUGIN_BODY_LIMIT") "true" }}
+        - limit
+        {{ end }}
+        - waf
       service: website-with-waf
     website:
       entryPoints: [http]
