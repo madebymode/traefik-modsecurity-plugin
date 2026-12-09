@@ -517,6 +517,45 @@ func TestModsecurity_ConnectionHeadersOnRegularRequests(t *testing.T) {
 	assert.Equal(t, "first", req.Header.Get("X-Local-One"))
 }
 
+func TestModsecurity_ForwardsAfterApprovalHeaders(t *testing.T) {
+	release := make(chan struct{})
+	waf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "4")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+			io.WriteString(w, "done")
+		case <-r.Context().Done():
+		}
+	}))
+	defer waf.Close()
+
+	cfg := CreateConfig()
+	cfg.ModSecurityUrl = waf.URL
+	cfg.TimeoutMillis = 10000
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	})
+	middleware, err := New(context.Background(), next, cfg, "waf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int, 1)
+	go func() {
+		rw := httptest.NewRecorder()
+		middleware.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, "/", nil))
+		done <- rw.Code
+	}()
+	defer close(release)
+	select {
+	case code := <-done:
+		assert.Equal(t, http.StatusCreated, code)
+	case <-time.After(2 * time.Second):
+		t.Fatal("approved request waited for the WAF response body")
+	}
+}
+
 func TestModsecurity_ReusesWAFConnectionsAfterBurst(t *testing.T) {
 	const burst = 4
 	var connections atomic.Int32
