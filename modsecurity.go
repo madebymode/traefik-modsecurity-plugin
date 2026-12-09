@@ -109,11 +109,16 @@ func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// Key the jail on the IP alone: RemoteAddr includes the ephemeral source port,
+	// which changes with every new connection.
 	clientIP := req.RemoteAddr
+	if host, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
+		clientIP = host
+	}
 
 	// Check if the client is in jail, if jail is enabled
 	if a.jailEnabled && a.isClientInJail(clientIP) {
-		a.logger.Printf("client %s is jailed", clientIP)
+		a.logger.Printf("client %s is jailed", req.RemoteAddr)
 		http.Error(rw, "Too Many Requests", http.StatusTooManyRequests)
 		return
 	}

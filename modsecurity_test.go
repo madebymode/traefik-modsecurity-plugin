@@ -223,3 +223,54 @@ func TestModsecurity_JailExpiryDoesNotHang(t *testing.T) {
 		t.Fatal("request after jail expiry did not return: jail lock deadlock")
 	}
 }
+
+func TestModsecurity_JailKeyIgnoresSourcePort(t *testing.T) {
+	wafServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("attack") != "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer wafServer.Close()
+
+	service := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	for _, tt := range []struct {
+		name  string
+		addrs [3]string
+	}{
+		{"ipv4", [3]string{"192.0.2.1:40001", "192.0.2.1:40002", "192.0.2.1:40003"}},
+		{"ipv6", [3]string{"[2001:db8::1]:40001", "[2001:db8::1]:40002", "[2001:db8::1]:40003"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			config := &Config{
+				TimeoutMillis:                  2000,
+				ModSecurityUrl:                 wafServer.URL,
+				JailEnabled:                    true,
+				BadRequestsThresholdCount:      2,
+				BadRequestsThresholdPeriodSecs: 600,
+				JailTimeDurationSecs:           600,
+			}
+			mw, err := New(context.Background(), service, config, "modsecurity-middleware")
+			if err != nil {
+				t.Fatalf("Failed to create middleware: %v", err)
+			}
+
+			send := func(target, remoteAddr string) int {
+				req := httptest.NewRequest(http.MethodGet, target, nil)
+				req.RemoteAddr = remoteAddr
+				rw := httptest.NewRecorder()
+				mw.ServeHTTP(rw, req)
+				return rw.Code
+			}
+
+			// Each request comes from a new connection, so a new source port.
+			assert.Equal(t, http.StatusForbidden, send("/?attack=1", tt.addrs[0]))
+			assert.Equal(t, http.StatusForbidden, send("/?attack=1", tt.addrs[1]))
+			assert.Equal(t, http.StatusTooManyRequests, send("/", tt.addrs[2]))
+		})
+	}
+}
