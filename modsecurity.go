@@ -19,9 +19,8 @@ import (
 )
 
 const (
-	defaultMaxBodySize = 10 << 20
-	maxJailEntries     = 65536
-	jailCleanupPeriod  = time.Minute
+	maxJailEntries    = 65536
+	jailCleanupPeriod = time.Minute
 )
 
 // Config the plugin configuration.
@@ -29,6 +28,7 @@ type Config struct {
 	TimeoutMillis                  int64  `json:"timeoutMillis,omitempty"`
 	ModSecurityUrl                 string `json:"modSecurityUrl,omitempty"`
 	MaxBodySize                    int64  `json:"maxBodySize,omitempty"`
+	StrictWAF                      bool   `json:"strictWAF,omitempty"`
 	JailEnabled                    bool   `json:"jailEnabled,omitempty"`
 	BadRequestsThresholdCount      int    `json:"badRequestsThresholdCount,omitempty"`
 	BadRequestsThresholdPeriodSecs int    `json:"badRequestsThresholdPeriodSecs,omitempty"` // Period in seconds to track attempts
@@ -39,7 +39,6 @@ type Config struct {
 func CreateConfig() *Config {
 	return &Config{
 		TimeoutMillis:                  2000,
-		MaxBodySize:                    defaultMaxBodySize,
 		JailEnabled:                    false,
 		BadRequestsThresholdCount:      25,
 		BadRequestsThresholdPeriodSecs: 600,
@@ -50,7 +49,8 @@ func CreateConfig() *Config {
 // Modsecurity a Modsecurity plugin.
 type Modsecurity struct {
 	next                           http.Handler
-	modSecurityURL                 *url.URL
+	modSecurityURL                 string
+	strictWAFURL                   *url.URL
 	maxBodySize                    int64
 	httpClient                     *http.Client
 	logger                         *log.Logger
@@ -67,28 +67,11 @@ type Modsecurity struct {
 // New creates a new Modsecurity plugin with the given configuration.
 // It returns an HTTP handler that can be integrated into the Traefik middleware chain.
 func New(_ context.Context, next http.Handler, config *Config, _ string) (http.Handler, error) {
-	wafURL, err := url.Parse(config.ModSecurityUrl)
-	if err != nil || wafURL.Hostname() == "" || (wafURL.Scheme != "http" && wafURL.Scheme != "https") ||
-		wafURL.User != nil || wafURL.ForceQuery || wafURL.RawQuery != "" || strings.Contains(config.ModSecurityUrl, "#") {
-		return nil, fmt.Errorf("modSecurityUrl must be an absolute HTTP or HTTPS URL without credentials, query, or fragment")
-	}
-	if config.TimeoutMillis < 0 || config.TimeoutMillis > int64(time.Duration(1<<63-1)/time.Millisecond) {
-		return nil, fmt.Errorf("timeoutMillis is out of range")
+	if config.ModSecurityUrl == "" {
+		return nil, fmt.Errorf("modSecurityUrl cannot be empty")
 	}
 	if config.MaxBodySize < 0 {
 		return nil, fmt.Errorf("maxBodySize cannot be negative")
-	}
-	if config.JailEnabled {
-		maxSeconds := int64(time.Duration(1<<63-1) / time.Second)
-		if config.BadRequestsThresholdCount <= 0 ||
-			config.BadRequestsThresholdPeriodSecs <= 0 || int64(config.BadRequestsThresholdPeriodSecs) > maxSeconds ||
-			config.JailTimeDurationSecs <= 0 || int64(config.JailTimeDurationSecs) > maxSeconds {
-			return nil, fmt.Errorf("jail threshold, threshold period, and jail duration must be positive and within range")
-		}
-	}
-	maxBodySize := config.MaxBodySize
-	if maxBodySize == 0 {
-		maxBodySize = defaultMaxBodySize
 	}
 
 	// Use a custom client with predefined timeout of 2 seconds
@@ -120,18 +103,37 @@ func New(_ context.Context, next http.Handler, config *Config, _ string) (http.H
 			return dialer.DialContext(ctx, network, addr)
 		},
 	}
+	client := &http.Client{Timeout: timeout, Transport: transport}
+	var wafURL *url.URL
+	if config.StrictWAF {
+		var err error
+		wafURL, err = url.Parse(config.ModSecurityUrl)
+		if err != nil || wafURL.Hostname() == "" || (wafURL.Scheme != "http" && wafURL.Scheme != "https") ||
+			wafURL.User != nil || wafURL.ForceQuery || wafURL.RawQuery != "" || strings.Contains(config.ModSecurityUrl, "#") {
+			return nil, fmt.Errorf("modSecurityUrl must be an absolute HTTP or HTTPS URL without credentials, query, or fragment")
+		}
+		if config.TimeoutMillis < 0 || config.TimeoutMillis > int64(time.Duration(1<<63-1)/time.Millisecond) {
+			return nil, fmt.Errorf("timeoutMillis is out of range")
+		}
+		if config.JailEnabled {
+			maxSeconds := int64(time.Duration(1<<63-1) / time.Second)
+			if config.BadRequestsThresholdCount <= 0 ||
+				config.BadRequestsThresholdPeriodSecs <= 0 || int64(config.BadRequestsThresholdPeriodSecs) > maxSeconds ||
+				config.JailTimeDurationSecs <= 0 || int64(config.JailTimeDurationSecs) > maxSeconds {
+				return nil, fmt.Errorf("jail threshold, threshold period, and jail duration must be positive and within range")
+			}
+		}
+		client.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
 
 	return &Modsecurity{
-		modSecurityURL: wafURL,
-		maxBodySize:    maxBodySize,
-		next:           next,
-		httpClient: &http.Client{
-			Timeout:   timeout,
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		modSecurityURL:                 config.ModSecurityUrl,
+		strictWAFURL:                   wafURL,
+		maxBodySize:                    config.MaxBodySize,
+		next:                           next,
+		httpClient:                     client,
 		logger:                         log.New(os.Stdout, "", log.LstdFlags),
 		jailEnabled:                    config.JailEnabled,
 		badRequestsThresholdCount:      config.BadRequestsThresholdCount,
@@ -143,9 +145,19 @@ func New(_ context.Context, next http.Handler, config *Config, _ string) (http.H
 }
 
 func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	if req.URL.Opaque != "" || !strings.HasPrefix(req.URL.Path, "/") || req.Method == http.MethodConnect {
-		http.Error(rw, "Unsupported request target", http.StatusBadRequest)
-		return
+	strict := a.strictWAFURL != nil
+	if strict {
+		if req.URL.Opaque != "" || !strings.HasPrefix(req.URL.Path, "/") || req.Method == http.MethodConnect {
+			http.Error(rw, "Unsupported request target", http.StatusBadRequest)
+			return
+		}
+	} else {
+		for _, upgrade := range req.Header.Values("Upgrade") {
+			if upgrade == "websocket" {
+				a.next.ServeHTTP(rw, req)
+				return
+			}
+		}
 	}
 
 	// Key the jail on the IP alone: RemoteAddr includes the ephemeral source port,
@@ -162,53 +174,48 @@ func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if req.ContentLength > a.maxBodySize {
+	if a.maxBodySize > 0 && req.ContentLength > a.maxBodySize {
 		http.Error(rw, "Request body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	var body []byte
 	if req.Body != nil && req.Body != http.NoBody {
-		limitedBody := http.MaxBytesReader(rw, req.Body, a.maxBodySize)
-		defer limitedBody.Close()
+		reader := req.Body
+		if a.maxBodySize > 0 {
+			reader = http.MaxBytesReader(rw, reader, a.maxBodySize)
+		}
+		defer reader.Close()
 		var err error
-		body, err = io.ReadAll(limitedBody)
+		body, err = io.ReadAll(reader)
 		if err != nil {
 			var sizeErr *http.MaxBytesError
 			if errors.As(err, &sizeErr) {
 				http.Error(rw, "Request body too large", http.StatusRequestEntityTooLarge)
-			} else {
+			} else if strict {
 				http.Error(rw, "Could not read request body", http.StatusBadRequest)
+			} else {
+				http.Error(rw, "", http.StatusBadGateway)
 			}
 			return
 		}
 		req.Body = io.NopCloser(bytes.NewReader(body))
 	}
-	if len(req.Trailer) != 0 {
+	if strict && len(req.Trailer) != 0 {
 		http.Error(rw, "Request trailers are unsupported", http.StatusBadRequest)
 		return
 	}
 
-	// Preserve encoded paths and raw queries while keeping the configured WAF authority.
-	target := *a.modSecurityURL
-	target.RawPath = target.EscapedPath()
-	if strings.HasSuffix(target.RawPath, "/") {
-		target.RawPath = strings.TrimSuffix(target.RawPath, "/")
-		target.Path = strings.TrimSuffix(target.Path, "/")
-	}
-	target.RawPath += req.URL.EscapedPath()
-	target.Path += req.URL.Path
-	target.RawQuery = req.URL.RawQuery
-	target.ForceQuery = req.URL.ForceQuery
-
-	proxyReq, err := http.NewRequestWithContext(req.Context(), req.Method, target.String(), bytes.NewReader(body))
+	proxyReq, err := http.NewRequestWithContext(req.Context(), req.Method, a.wafRequestURL(req), bytes.NewReader(body))
 	if err != nil {
 		http.Error(rw, "", http.StatusBadGateway)
 		return
 	}
 
-	proxyReq.Host = req.Host
 	proxyReq.Header = req.Header.Clone()
-	stripHopByHopHeaders(proxyReq.Header)
+	if strict {
+		proxyReq.Host = req.Host
+		stripHopByHopHeaders(proxyReq.Header)
+	}
 
 	resp, err := a.httpClient.Do(proxyReq)
 	if err != nil {
@@ -221,10 +228,13 @@ func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		if resp.StatusCode == http.StatusForbidden && a.jailEnabled {
 			a.recordOffense(clientIP)
 		}
+		if strict {
+			stripHopByHopHeaders(resp.Header)
+		}
 		forwardResponse(resp, rw)
 		return
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if strict && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
 		resp.Body.Close()
 		a.logger.Printf("unexpected ModSecurity response status: %d", resp.StatusCode)
 		http.Error(rw, "", http.StatusBadGateway)
@@ -237,6 +247,29 @@ func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	}
 	resp.Body.Close()
 	a.next.ServeHTTP(rw, req)
+}
+
+func (a *Modsecurity) wafRequestURL(req *http.Request) string {
+	if a.strictWAFURL == nil {
+		requestURI := req.RequestURI
+		if requestURI == "" {
+			requestURI = req.URL.RequestURI()
+		}
+		return a.modSecurityURL + requestURI
+	}
+
+	// Preserve encoded paths and raw queries while keeping the configured WAF authority.
+	target := *a.strictWAFURL
+	target.RawPath = target.EscapedPath()
+	if strings.HasSuffix(target.RawPath, "/") {
+		target.RawPath = strings.TrimSuffix(target.RawPath, "/")
+		target.Path = strings.TrimSuffix(target.Path, "/")
+	}
+	target.RawPath += req.URL.EscapedPath()
+	target.Path += req.URL.Path
+	target.RawQuery = req.URL.RawQuery
+	target.ForceQuery = req.URL.ForceQuery
+	return target.String()
 }
 
 func stripHopByHopHeaders(header http.Header) {
@@ -254,7 +287,6 @@ func stripHopByHopHeaders(header http.Header) {
 }
 
 func forwardResponse(resp *http.Response, rw http.ResponseWriter) {
-	stripHopByHopHeaders(resp.Header)
 	for k, vv := range resp.Header {
 		for _, v := range vv {
 			rw.Header().Add(k, v)
@@ -278,8 +310,10 @@ func (a *Modsecurity) recordOffense(clientIP string) {
 		}
 		delete(a.jailRelease, clientIP)
 	}
-	if _, exists := a.jail[clientIP]; !exists && len(a.jail)+len(a.jailRelease) >= maxJailEntries {
-		return
+	if a.strictWAFURL != nil {
+		if _, exists := a.jail[clientIP]; !exists && len(a.jail)+len(a.jailRelease) >= maxJailEntries {
+			return
+		}
 	}
 	// Remove offenses that are older than the threshold period
 	if offenses, exists := a.jail[clientIP]; exists {

@@ -132,6 +132,7 @@ func TestModsecurity_ServeHTTP(t *testing.T) {
 
 			config := &Config{
 				TimeoutMillis:                  2000,
+				StrictWAF:                      true,
 				ModSecurityUrl:                 modsecurityMockServer.URL,
 				JailEnabled:                    tt.jailEnabled,
 				BadRequestsThresholdCount:      25,
@@ -313,6 +314,7 @@ func TestModsecurity_RequiresWAFApproval(t *testing.T) {
 
 	config := CreateConfig()
 	config.ModSecurityUrl = waf.URL + "/inspect/"
+	config.StrictWAF = true
 	config.MaxBodySize = 4
 	service := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "websocket", r.Header.Get("Upgrade"))
@@ -350,6 +352,54 @@ func TestModsecurity_RequiresWAFApproval(t *testing.T) {
 			assert.Equal(t, tt.status, rw.Code)
 		})
 	}
+}
+
+func TestModsecurity_PreviousReleaseDefaults(t *testing.T) {
+	var wafCalls atomic.Int32
+	waf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wafCalls.Add(1)
+		assert.NotEqual(t, "app.example.com", r.Host)
+		switch r.URL.Path {
+		case "/redirect":
+			http.Redirect(w, r, "/allowed", http.StatusTemporaryRedirect)
+		case "/large":
+			copied, err := io.Copy(io.Discard, r.Body)
+			if assert.NoError(t, err) {
+				assert.Equal(t, int64(10<<20)+1, copied)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer waf.Close()
+
+	config := CreateConfig()
+	config.ModSecurityUrl = waf.URL
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	})
+	middleware, err := New(context.Background(), backend, config, "waf")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"/redirect", "/allowed", "/allowed", "/large", "/socket"} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			if path == "/large" {
+				req = httptest.NewRequest(http.MethodPost, path, strings.NewReader(strings.Repeat("a", (10<<20)+1)))
+			}
+			req.Host = "app.example.com"
+			if path == "/socket" {
+				req.Header.Set("Upgrade", "websocket")
+			}
+			rw := httptest.NewRecorder()
+			middleware.ServeHTTP(rw, req)
+			assert.Equal(t, http.StatusCreated, rw.Code)
+		})
+	}
+	assert.Equal(t, int32(5), wafCalls.Load())
 }
 
 func TestModsecurity_ReusesWAFConnectionsAfterBurst(t *testing.T) {
