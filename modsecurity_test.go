@@ -399,7 +399,85 @@ func TestModsecurity_PreviousReleaseDefaults(t *testing.T) {
 			assert.Equal(t, http.StatusCreated, rw.Code)
 		})
 	}
-	assert.Equal(t, int32(5), wafCalls.Load())
+	assert.Equal(t, int32(6), wafCalls.Load())
+}
+
+func TestModsecurity_InspectsUpgradeRequestsInBothModes(t *testing.T) {
+	for _, mode := range []struct {
+		name   string
+		strict bool
+	}{
+		{"default", false},
+		{"strict", true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, tt := range []struct {
+				name       string
+				method     string
+				body       string
+				wafStatus  int
+				wantStatus int
+			}{
+				{"approved handshake", http.MethodGet, "", http.StatusNoContent, http.StatusOK},
+				{"denied handshake", http.MethodGet, "", http.StatusForbidden, http.StatusForbidden},
+				{"denied upload", http.MethodPost, "sample body", http.StatusForbidden, http.StatusForbidden},
+				{"redirected handshake", http.MethodGet, "", http.StatusTemporaryRedirect, http.StatusBadGateway},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					var wafCalls atomic.Int32
+					waf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						wafCalls.Add(1)
+						assert.Equal(t, tt.method, r.Method)
+						assert.Equal(t, "/socket?room=demo", r.RequestURI)
+						for _, name := range []string{"Connection", "Upgrade", "Expect", "X-Connection-Only"} {
+							assert.Empty(t, r.Header.Get(name), name)
+						}
+						assert.Equal(t, "13", r.Header.Get("Sec-WebSocket-Version"))
+						body, err := io.ReadAll(r.Body)
+						assert.NoError(t, err)
+						assert.Equal(t, tt.body, string(body))
+						if tt.wafStatus == http.StatusTemporaryRedirect {
+							w.Header().Set("Location", "/other")
+						}
+						w.WriteHeader(tt.wafStatus)
+					}))
+					defer waf.Close()
+
+					backendCalls := 0
+					backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						backendCalls++
+						assert.Equal(t, "websocket", r.Header.Get("Upgrade"))
+						assert.Equal(t, "Upgrade, X-Connection-Only", r.Header.Get("Connection"))
+						w.WriteHeader(http.StatusOK)
+					})
+					config := CreateConfig()
+					config.ModSecurityUrl = waf.URL
+					config.StrictWAF = mode.strict
+					middleware, err := New(context.Background(), backend, config, "waf")
+					if err != nil {
+						t.Fatal(err)
+					}
+					req := httptest.NewRequest(tt.method, "/socket?room=demo", strings.NewReader(tt.body))
+					req.Header.Set("Connection", "Upgrade, X-Connection-Only")
+					req.Header.Set("X-Connection-Only", "local")
+					req.Header.Set("Upgrade", "websocket")
+					req.Header.Set("Sec-WebSocket-Version", "13")
+					if tt.body != "" {
+						req.Header.Set("Expect", "100-continue")
+					}
+					rw := httptest.NewRecorder()
+					middleware.ServeHTTP(rw, req)
+					assert.Equal(t, tt.wantStatus, rw.Code)
+					assert.Equal(t, int32(1), wafCalls.Load())
+					if tt.wantStatus == http.StatusOK {
+						assert.Equal(t, 1, backendCalls)
+					} else {
+						assert.Zero(t, backendCalls)
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestModsecurity_ReusesWAFConnectionsAfterBurst(t *testing.T) {
