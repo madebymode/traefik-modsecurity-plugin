@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -349,4 +350,62 @@ func TestModsecurity_RequiresWAFApproval(t *testing.T) {
 			assert.Equal(t, tt.status, rw.Code)
 		})
 	}
+}
+
+func TestModsecurity_ReusesWAFConnectionsAfterBurst(t *testing.T) {
+	const burst = 4
+	var connections atomic.Int32
+	arrivals := make(chan struct{}, burst)
+	release := make(chan struct{}, burst)
+	waf := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrivals <- struct{}{}
+		select {
+		case <-release:
+			w.WriteHeader(http.StatusNoContent)
+		case <-r.Context().Done():
+		}
+	}))
+	waf.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	waf.Start()
+	defer waf.Close()
+
+	config := CreateConfig()
+	config.ModSecurityUrl = waf.URL
+	config.TimeoutMillis = 5000
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	middleware, err := New(context.Background(), next, config, "waf")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for round := 0; round < 2; round++ {
+		status := make(chan int, burst)
+		for i := 0; i < burst; i++ {
+			go func() {
+				rw := httptest.NewRecorder()
+				middleware.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, "/", nil))
+				status <- rw.Code
+			}()
+		}
+		for i := 0; i < burst; i++ {
+			select {
+			case <-arrivals:
+			case <-time.After(5 * time.Second):
+				t.Fatal("not all requests reached the WAF")
+			}
+		}
+		for i := 0; i < burst; i++ {
+			release <- struct{}{}
+		}
+		for i := 0; i < burst; i++ {
+			assert.Equal(t, http.StatusOK, <-status)
+		}
+	}
+	assert.Equal(t, int32(burst), connections.Load(), "the second burst should reuse the first burst's connections")
 }
