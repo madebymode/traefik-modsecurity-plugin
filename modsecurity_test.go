@@ -3,14 +3,16 @@ package traefik_modsecurity_plugin
 import (
 	"bytes"
 	"context"
-	"github.com/stretchr/testify/assert"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestModsecurity_ServeHTTP(t *testing.T) {
@@ -66,7 +68,7 @@ func TestModsecurity_ServeHTTP(t *testing.T) {
 			jailEnabled:     false,
 		},
 		{
-			name: "Does not forward Websockets",
+			name: "Inspects WebSocket handshakes",
 			request: &http.Request{
 				Body: http.NoBody,
 				Header: http.Header{
@@ -76,12 +78,12 @@ func TestModsecurity_ServeHTTP(t *testing.T) {
 				URL:    req.URL,
 			},
 			wafResponse: response{
-				StatusCode: 200,
-				Body:       "Response from waf",
+				StatusCode: 403,
+				Body:       "Request blocked",
 			},
 			serviceResponse: serviceResponse,
-			expectBody:      "Response from service",
-			expectStatus:    200,
+			expectBody:      "Request blocked",
+			expectStatus:    403,
 			jailEnabled:     false,
 		},
 		{
@@ -96,8 +98,8 @@ func TestModsecurity_ServeHTTP(t *testing.T) {
 			expectStatus:    http.StatusTooManyRequests,
 			jailEnabled:     true,
 			jailConfig: &Config{
-				JailEnabled:                true,
-				BadRequestsThresholdCount:  3,
+				JailEnabled:                    true,
+				BadRequestsThresholdCount:      3,
 				BadRequestsThresholdPeriodSecs: 10,
 				JailTimeDurationSecs:           10,
 			},
@@ -128,10 +130,10 @@ func TestModsecurity_ServeHTTP(t *testing.T) {
 			})
 
 			config := &Config{
-				TimeoutMillis:              2000,
-				ModSecurityUrl:             modsecurityMockServer.URL,
-				JailEnabled:                tt.jailEnabled,
-				BadRequestsThresholdCount:  25,
+				TimeoutMillis:                  2000,
+				ModSecurityUrl:                 modsecurityMockServer.URL,
+				JailEnabled:                    tt.jailEnabled,
+				BadRequestsThresholdCount:      25,
 				BadRequestsThresholdPeriodSecs: 600,
 				JailTimeDurationSecs:           600,
 			}
@@ -146,17 +148,29 @@ func TestModsecurity_ServeHTTP(t *testing.T) {
 				t.Fatalf("Failed to create middleware: %v", err)
 			}
 
+			newRequest := func() *http.Request {
+				req := tt.request.Clone(tt.request.Context())
+				if req.GetBody != nil {
+					var err error
+					req.Body, err = req.GetBody()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				return req
+			}
+
 			rw := httptest.NewRecorder()
 
 			for i := 0; i < config.BadRequestsThresholdCount; i++ {
-				middleware.ServeHTTP(rw, tt.request.Clone(tt.request.Context()))
+				middleware.ServeHTTP(rw, newRequest())
 				if tt.jailEnabled && i < config.BadRequestsThresholdCount-1 {
 					assert.Equal(t, tt.wafResponse.StatusCode, rw.Result().StatusCode)
 				}
 			}
 
 			rw = httptest.NewRecorder()
-			middleware.ServeHTTP(rw, tt.request.Clone(tt.request.Context()))
+			middleware.ServeHTTP(rw, newRequest())
 			resp := rw.Result()
 			body, _ := io.ReadAll(resp.Body)
 			assert.Equal(t, tt.expectBody, string(body))
@@ -271,6 +285,63 @@ func TestModsecurity_JailKeyIgnoresSourcePort(t *testing.T) {
 			assert.Equal(t, http.StatusForbidden, send("/?attack=1", tt.addrs[0]))
 			assert.Equal(t, http.StatusForbidden, send("/?attack=1", tt.addrs[1]))
 			assert.Equal(t, http.StatusTooManyRequests, send("/", tt.addrs[2]))
+		})
+	}
+}
+
+func TestModsecurity_RequiresWAFApproval(t *testing.T) {
+	waf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/inspect/redirect" {
+			http.Redirect(w, r, "/inspect/valid", http.StatusTemporaryRedirect)
+			return
+		}
+		assert.Equal(t, "/inspect/valid%20path?count=1&count=2", r.RequestURI)
+		assert.Equal(t, "app.example.com", r.Host)
+		assert.Equal(t, "", r.Header.Get("Connection"))
+		assert.Equal(t, "", r.Header.Get("Upgrade"))
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		assert.Equal(t, "data", string(body))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer waf.Close()
+
+	config := CreateConfig()
+	config.ModSecurityUrl = waf.URL + "/inspect/"
+	service := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "websocket", r.Header.Get("Upgrade"))
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		assert.Equal(t, "data", string(body))
+		w.WriteHeader(http.StatusCreated)
+	})
+	middleware, err := New(context.Background(), service, config, "waf")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name   string
+		path   string
+		body   string
+		length int64
+		status int
+	}{
+		{"allowed", "/valid%20path?count=1&count=2", "data", 4, http.StatusCreated},
+		{"redirect", "/redirect", "data", 4, http.StatusBadGateway},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://app.example.com"+tt.path, strings.NewReader(tt.body))
+			req.ContentLength = tt.length
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "websocket")
+			rw := httptest.NewRecorder()
+			middleware.ServeHTTP(rw, req)
+			assert.Equal(t, tt.status, rw.Code)
 		})
 	}
 }

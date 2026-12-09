@@ -10,7 +10,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -22,7 +24,7 @@ type Config struct {
 	JailEnabled                    bool   `json:"jailEnabled,omitempty"`
 	BadRequestsThresholdCount      int    `json:"badRequestsThresholdCount,omitempty"`
 	BadRequestsThresholdPeriodSecs int    `json:"badRequestsThresholdPeriodSecs,omitempty"` // Period in seconds to track attempts
-	JailTimeDurationSecs           int    `json:"jailTimeDurationSecs,omitempty"`                     // How long a client spends in Jail in seconds
+	JailTimeDurationSecs           int    `json:"jailTimeDurationSecs,omitempty"`           // How long a client spends in Jail in seconds
 }
 
 // CreateConfig creates the default plugin configuration.
@@ -39,8 +41,7 @@ func CreateConfig() *Config {
 // Modsecurity a Modsecurity plugin.
 type Modsecurity struct {
 	next                           http.Handler
-	modSecurityUrl                 string
-	name                           string
+	modSecurityURL                 *url.URL
 	httpClient                     *http.Client
 	logger                         *log.Logger
 	jailEnabled                    bool
@@ -54,9 +55,14 @@ type Modsecurity struct {
 
 // New creates a new Modsecurity plugin with the given configuration.
 // It returns an HTTP handler that can be integrated into the Traefik middleware chain.
-func New(ctx context.Context, next http.Handler, config *Config, name string) (http.Handler, error) {
-	if len(config.ModSecurityUrl) == 0 {
-		return nil, fmt.Errorf("modSecurityUrl cannot be empty")
+func New(_ context.Context, next http.Handler, config *Config, _ string) (http.Handler, error) {
+	wafURL, err := url.Parse(config.ModSecurityUrl)
+	if err != nil || wafURL.Hostname() == "" || (wafURL.Scheme != "http" && wafURL.Scheme != "https") ||
+		wafURL.User != nil || wafURL.ForceQuery || wafURL.RawQuery != "" || strings.Contains(config.ModSecurityUrl, "#") {
+		return nil, fmt.Errorf("modSecurityUrl must be an absolute HTTP or HTTPS URL without credentials, query, or fragment")
+	}
+	if config.TimeoutMillis < 0 || config.TimeoutMillis > int64(time.Duration(1<<63-1)/time.Millisecond) {
+		return nil, fmt.Errorf("timeoutMillis is out of range")
 	}
 
 	// Use a custom client with predefined timeout of 2 seconds
@@ -89,10 +95,15 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 	}
 
 	return &Modsecurity{
-		modSecurityUrl:                 config.ModSecurityUrl,
-		next:                           next,
-		name:                           name,
-		httpClient:                     &http.Client{Timeout: timeout, Transport: transport},
+		modSecurityURL: wafURL,
+		next:           next,
+		httpClient: &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		logger:                         log.New(os.Stdout, "", log.LstdFlags),
 		jailEnabled:                    config.JailEnabled,
 		badRequestsThresholdCount:      config.BadRequestsThresholdCount,
@@ -104,8 +115,8 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 }
 
 func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	if isWebsocket(req) {
-		a.next.ServeHTTP(rw, req)
+	if req.URL.Opaque != "" || !strings.HasPrefix(req.URL.Path, "/") || req.Method == http.MethodConnect {
+		http.Error(rw, "Unsupported request target", http.StatusBadRequest)
 		return
 	}
 
@@ -123,61 +134,89 @@ func (a *Modsecurity) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Buffer the body if we want to read it here and send it in the request.
-	body, err := io.ReadAll(req.Body)
-	if err != nil {
-		a.logger.Printf("fail to read incoming request: %s", err.Error())
-		http.Error(rw, "", http.StatusBadGateway)
-		return
+	var body []byte
+	if req.Body != nil && req.Body != http.NoBody {
+		defer req.Body.Close()
+		var err error
+		body, err = io.ReadAll(req.Body)
+		if err != nil {
+			http.Error(rw, "Could not read request body", http.StatusBadRequest)
+			return
+		}
+		req.Body = io.NopCloser(bytes.NewReader(body))
 	}
-	req.Body = io.NopCloser(bytes.NewReader(body))
-
-	// Create a new URL from the raw RequestURI sent by the client
-	url := fmt.Sprintf("%s%s", a.modSecurityUrl, req.RequestURI)
-
-	proxyReq, err := http.NewRequest(req.Method, url, bytes.NewReader(body))
-	if err != nil {
-		a.logger.Printf("fail to prepare forwarded request: %s", err.Error())
-		http.Error(rw, "", http.StatusBadGateway)
+	if len(req.Trailer) != 0 {
+		http.Error(rw, "Request trailers are unsupported", http.StatusBadRequest)
 		return
 	}
 
-	// We may want to filter some headers, otherwise we could just use a shallow copy
-	proxyReq.Header = make(http.Header)
-	for h, val := range req.Header {
-		proxyReq.Header[h] = val
+	// Preserve encoded paths and raw queries while keeping the configured WAF authority.
+	target := *a.modSecurityURL
+	target.RawPath = target.EscapedPath()
+	if strings.HasSuffix(target.RawPath, "/") {
+		target.RawPath = strings.TrimSuffix(target.RawPath, "/")
+		target.Path = strings.TrimSuffix(target.Path, "/")
 	}
+	target.RawPath += req.URL.EscapedPath()
+	target.Path += req.URL.Path
+	target.RawQuery = req.URL.RawQuery
+	target.ForceQuery = req.URL.ForceQuery
+
+	proxyReq, err := http.NewRequestWithContext(req.Context(), req.Method, target.String(), bytes.NewReader(body))
+	if err != nil {
+		http.Error(rw, "", http.StatusBadGateway)
+		return
+	}
+
+	proxyReq.Host = req.Host
+	proxyReq.Header = req.Header.Clone()
+	stripHopByHopHeaders(proxyReq.Header)
 
 	resp, err := a.httpClient.Do(proxyReq)
 	if err != nil {
-		a.logger.Printf("fail to send HTTP request to modsec: %s", err.Error())
+		a.logger.Print("failed to send HTTP request to ModSecurity")
 		http.Error(rw, "", http.StatusBadGateway)
 		return
 	}
-	defer resp.Body.Close()
-
 	if resp.StatusCode >= 400 {
+		defer resp.Body.Close()
 		if resp.StatusCode == http.StatusForbidden && a.jailEnabled {
 			a.recordOffense(clientIP)
 		}
 		forwardResponse(resp, rw)
 		return
 	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		resp.Body.Close()
+		a.logger.Printf("unexpected ModSecurity response status: %d", resp.StatusCode)
+		http.Error(rw, "", http.StatusBadGateway)
+		return
+	}
 
+	// Drain small responses to let the transport reuse its connection to the WAF.
+	if resp.ContentLength > 0 && resp.ContentLength <= 32<<10 {
+		io.Copy(io.Discard, resp.Body)
+	}
+	resp.Body.Close()
 	a.next.ServeHTTP(rw, req)
 }
 
-func isWebsocket(req *http.Request) bool {
-	for _, header := range req.Header["Upgrade"] {
-		if header == "websocket" {
-			return true
+func stripHopByHopHeaders(header http.Header) {
+	for _, value := range header.Values("Connection") {
+		for _, field := range strings.Split(value, ",") {
+			header.Del(strings.TrimSpace(field))
 		}
 	}
-	return false
+	for _, field := range []string{
+		"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
+		"Proxy-Authorization", "TE", "Trailer", "Transfer-Encoding", "Upgrade",
+	} {
+		header.Del(field)
+	}
 }
 
 func forwardResponse(resp *http.Response, rw http.ResponseWriter) {
-	// Copy headers
+	stripHopByHopHeaders(resp.Header)
 	for k, vv := range resp.Header {
 		for _, v := range vv {
 			rw.Header().Add(k, v)
